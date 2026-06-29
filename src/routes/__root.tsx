@@ -131,6 +131,8 @@ function RootShell({ children }: { children: ReactNode }) {
   );
 }
 
+import { FloatingChatbot } from "@/components/chat/FloatingChatbot";
+
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   const router = useRouter();
@@ -151,6 +153,7 @@ function RootComponent() {
   return (
     <QueryClientProvider client={queryClient}>
       <Outlet />
+      <FloatingChatbot />
       <Toaster richColors position="top-right" />
     </QueryClientProvider>
   );

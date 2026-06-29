@@ -19,100 +19,97 @@ const AnalysisSchema = z.object({
 
 export type AnalysisResult = z.infer<typeof AnalysisSchema>;
 
-async function callLovableAI(imageDataUrl: string): Promise<AnalysisResult> {
-  const key = process.env.LOVABLE_API_KEY;
-  if (!key) throw new Error("LOVABLE_API_KEY tidak tersedia");
+// ─────────────────────────────────────────────────────────────
+// Groq AI – free tier, vision capable (Llama 4 Scout)
+// ─────────────────────────────────────────────────────────────
+async function callAI(imageDataUrl: string): Promise<AnalysisResult> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key)
+    throw new Error(
+      "GROQ_API_KEY tidak tersedia. Tambahkan ke file .env dan restart server.",
+    );
 
-  const systemPrompt = `Kamu adalah ahli patologi tanaman. Analisis foto tanaman yang diberikan dan kembalikan diagnosis dalam Bahasa Indonesia. Jika gambar bukan tanaman/daun, tetap kembalikan objek dengan plant_name "Tidak terdeteksi", status "sehat", confidence 0, dan diagnosis menjelaskan bahwa gambar bukan tanaman.`;
+  const systemPrompt =
+    "Kamu adalah ahli patologi tanaman. Analisis foto tanaman yang diberikan dan kembalikan diagnosis dalam Bahasa Indonesia. " +
+    'Jika gambar bukan tanaman/daun, kembalikan plant_name "Tidak terdeteksi", status "sehat", confidence 0, damage_level 0. ' +
+    "PENTING: Kembalikan response HANYA sebagai JSON murni, tanpa markdown atau teks lain.";
 
-  const response = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+  const userPrompt =
+    "Analisis foto tanaman ini. Identifikasi spesies, status kesehatan (sehat/ringan/sedang/berat), " +
+    "confidence (0-100), damage_level (0-100), diagnosis singkat, 3-5 rekomendasi treatment, dan 3-5 langkah prevention. " +
+    'Kembalikan HANYA objek JSON dengan field: plant_name, status, confidence, damage_level, diagnosis, treatment (array string), prevention (array string).';
+
+  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${key}`,
     },
     body: JSON.stringify({
-      model: "google/gemini-3-flash-preview",
+      model: "meta-llama/llama-4-scout-17b-16e-instruct",
       messages: [
         { role: "system", content: systemPrompt },
         {
           role: "user",
           content: [
-            {
-              type: "text",
-              text: "Analisis foto tanaman ini. Identifikasi spesies, status kesehatan, persentase keyakinan, tingkat kerusakan (0-100), diagnosis penyakit, rekomendasi perawatan, dan langkah pencegahan.",
-            },
+            { type: "text", text: userPrompt },
             { type: "image_url", image_url: { url: imageDataUrl } },
           ],
         },
       ],
-      tools: [
-        {
-          type: "function",
-          function: {
-            name: "report_diagnosis",
-            description: "Laporkan diagnosis kesehatan tanaman",
-            parameters: {
-              type: "object",
-              properties: {
-                plant_name: { type: "string", description: "Nama tanaman dalam Bahasa Indonesia" },
-                status: {
-                  type: "string",
-                  enum: ["sehat", "ringan", "sedang", "berat"],
-                  description: "Status kesehatan",
-                },
-                confidence: { type: "number", description: "Keyakinan AI 0-100" },
-                damage_level: { type: "number", description: "Tingkat kerusakan 0-100" },
-                diagnosis: { type: "string", description: "Diagnosis singkat 1-2 kalimat" },
-                treatment: {
-                  type: "array",
-                  items: { type: "string" },
-                  description: "3-5 rekomendasi penanganan",
-                },
-                prevention: {
-                  type: "array",
-                  items: { type: "string" },
-                  description: "3-5 langkah pencegahan",
-                },
-              },
-              required: [
-                "plant_name",
-                "status",
-                "confidence",
-                "damage_level",
-                "diagnosis",
-                "treatment",
-                "prevention",
-              ],
-            },
-          },
-        },
-      ],
-      tool_choice: { type: "function", function: { name: "report_diagnosis" } },
+      temperature: 0.2,
+      max_tokens: 1024,
     }),
   });
 
   if (!response.ok) {
-    const txt = await response.text();
-    if (response.status === 429) {
+    let errorMsg = "";
+    try {
+      const errData = (await response.json()) as { error?: { message?: string } };
+      errorMsg = errData?.error?.message ?? "";
+    } catch {
+      errorMsg = await response.text().catch(() => "");
+    }
+    console.error(`[Groq] HTTP ${response.status}:`, errorMsg);
+
+    if (response.status === 429)
       throw new Error("Batas penggunaan AI tercapai. Coba lagi sebentar.");
-    }
-    if (response.status === 402) {
-      throw new Error("Kredit AI habis. Silakan tambah kredit di workspace.");
-    }
-    throw new Error(`AI gagal: ${response.status} ${txt.slice(0, 200)}`);
+    if (response.status === 401)
+      throw new Error(
+        "GROQ_API_KEY tidak valid. Pastikan key sudah benar dari https://console.groq.com",
+      );
+    if (response.status === 400)
+      throw new Error(`Permintaan tidak valid: ${errorMsg}`);
+    throw new Error(`AI gagal (HTTP ${response.status}): ${errorMsg}`);
   }
 
-  const data = await response.json();
-  const toolCall = data?.choices?.[0]?.message?.tool_calls?.[0];
-  if (!toolCall) throw new Error("AI tidak mengembalikan diagnosis terstruktur");
-  const args = JSON.parse(toolCall.function.arguments);
+  const data = (await response.json()) as {
+    choices?: [{ message?: { content?: string } }];
+  };
+  const content = data?.choices?.[0]?.message?.content;
+  if (!content) throw new Error("AI tidak mengembalikan response. Coba lagi.");
+
+  // Ambil JSON dari response (kadang ada teks pembungkus)
+  let jsonStr = content.trim();
+  const jsonMatch = jsonStr.match(/\{[\s\S]*\}/);
+  if (jsonMatch) jsonStr = jsonMatch[0];
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+  } catch {
+    console.error("[Groq] Response bukan JSON valid:", content.slice(0, 400));
+    throw new Error("AI tidak mengembalikan format yang valid. Coba lagi.");
+  }
+
   // Normalisasi: model kadang mengembalikan 0-1, ubah ke skala 0-100
-  if (typeof args.confidence === "number" && args.confidence <= 1) args.confidence *= 100;
-  if (typeof args.damage_level === "number" && args.damage_level <= 1) args.damage_level *= 100;
-  args.confidence = Math.max(0, Math.min(100, Number(args.confidence) || 0));
-  args.damage_level = Math.max(0, Math.min(100, Number(args.damage_level) || 0));
-  return AnalysisSchema.parse(args);
+  if (typeof parsed.confidence === "number" && parsed.confidence <= 1) parsed.confidence *= 100;
+  if (typeof parsed.damage_level === "number" && parsed.damage_level <= 1)
+    parsed.damage_level *= 100;
+  parsed.confidence = Math.max(0, Math.min(100, Number(parsed.confidence) || 0));
+  parsed.damage_level = Math.max(0, Math.min(100, Number(parsed.damage_level) || 0));
+
+  return AnalysisSchema.parse(parsed);
 }
 
 // Public: tanpa login, tidak menyimpan
@@ -121,8 +118,7 @@ export const analyzeScanPublic = createServerFn({ method: "POST" })
     z.object({ imageDataUrl: z.string().min(20).max(15_000_000) }).parse(input),
   )
   .handler(async ({ data }) => {
-    const result = await callLovableAI(data.imageDataUrl);
-    return result;
+    return callAI(data.imageDataUrl);
   });
 
 // Authenticated: analisis + simpan ke riwayat
@@ -131,7 +127,7 @@ export const analyzeAndSaveScan = createServerFn({ method: "POST" })
   .inputValidator((input: unknown) => ScanInput.parse(input))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    const result = await callLovableAI(data.imageDataUrl);
+    const result = await callAI(data.imageDataUrl);
 
     let imageUrl = "";
     // Upload gambar ke storage privat
